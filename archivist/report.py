@@ -7,7 +7,7 @@ import time
 from collections import Counter, defaultdict
 
 from .catalog import Catalog
-from .scope import describe_dict
+from .scope import Scope, describe_dict
 
 CATEGORIES = {
     "documents": "pdf doc docx odt rtf txt md tex pages epub mobi djvu xls xlsx ods csv ppt pptx odp",
@@ -51,25 +51,28 @@ def _table(headers: list[str], rows: list[list], right: set[int] = frozenset()) 
     return "\n".join(out) + "\n"
 
 
+def latest_full_scan(cat: Catalog) -> int | None:
+    """Id of the most recent complete, unrestricted scan run, or None if there isn't one."""
+    best = None
+    for r in cat.runs("scan"):  # ordered by id
+        if r["status"] == "complete" and Scope(**json.loads(r["scope_json"])).is_unrestricted():
+            best = r["id"]
+    return best
+
+
 def _coverage(cat: Catalog) -> tuple[bool, list]:
-    runs = cat.runs("scan")
-    full = False
-    for r in runs:
-        scope = json.loads(r["scope_json"])
-        from .scope import Scope
-        if r["status"] == "complete" and Scope(**scope).is_unrestricted():
-            full = True
-    return full, runs
+    return latest_full_scan(cat) is not None, cat.runs("scan")
 
 
-def dir_rollup(cat: Catalog) -> dict[str, list[int]]:
-    """path -> [recursive_files, recursive_bytes] for every directory."""
+def dir_rollup(cat: Catalog, since: int = 0) -> dict[str, list[int]]:
+    """path -> [recursive_files, recursive_bytes] for every directory seen in run `since` or later."""
     agg: dict[str, list[int]] = defaultdict(lambda: [0, 0])
-    for r in cat.db.execute("SELECT dir_path, COUNT(*) n, SUM(size) b FROM files GROUP BY dir_path"):
+    for r in cat.db.execute("SELECT dir_path, COUNT(*) n, SUM(size) b FROM files "
+                          "WHERE last_seen_run>=? GROUP BY dir_path", (since,)):
         agg[r["dir_path"]][0] += r["n"]
         agg[r["dir_path"]][1] += r["b"]
-    parents = {r["path"]: r["parent_path"] for r in cat.db.execute("SELECT path,parent_path FROM directories")}
-    depth = {r["path"]: r["depth"] for r in cat.db.execute("SELECT path,depth FROM directories")}
+    parents = {r["path"]: r["parent_path"] for r in cat.db.execute("SELECT path,parent_path FROM directories WHERE last_seen_run>=?", (since,))}
+    depth = {r["path"]: r["depth"] for r in cat.db.execute("SELECT path,depth FROM directories WHERE last_seen_run>=?", (since,))}
     for path in sorted(parents, key=lambda p: -depth[p]):
         par = parents[path]
         if par is not None and par in parents:
@@ -79,15 +82,17 @@ def dir_rollup(cat: Catalog) -> dict[str, list[int]]:
     return {p: agg[p] for p in parents}
 
 
-def backup_candidates(cat: Catalog, min_score: int = 3) -> list[dict]:
+def backup_candidates(cat: Catalog, min_score: int = 3, since: int = 0) -> list[dict]:
     names = defaultdict(set)
-    for r in cat.db.execute("SELECT parent_path p, name FROM directories WHERE parent_path IS NOT NULL"):
+    for r in cat.db.execute("SELECT parent_path p, name FROM directories "
+                          "WHERE parent_path IS NOT NULL AND last_seen_run>=?", (since,)):
         names[r["p"]].add(r["name"].lower())
-    for r in cat.db.execute("SELECT dir_path p, name FROM files WHERE name LIKE '.%' OR name LIKE 'ntuser%'"):
+    for r in cat.db.execute("SELECT dir_path p, name FROM files "
+                          "WHERE (name LIKE '.%' OR name LIKE 'ntuser%') AND last_seen_run>=?", (since,)):
         names[r["p"]].add(r["name"].lower())
-    roll = dir_rollup(cat)
+    roll = dir_rollup(cat, since)
     found = []
-    for r in cat.db.execute("SELECT path, name, depth FROM directories WHERE depth>0"):
+    for r in cat.db.execute("SELECT path, name, depth FROM directories WHERE depth>0 AND last_seen_run>=?", (since,)):
         reasons, score = [], 0
         if BACKUP_NAME.search(r["name"]):
             score += 1
@@ -113,6 +118,8 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     db = cat.db
     out: list[str] = ["# NAS Discovery Report\n"]
     full, runs = _coverage(cat)
+    cutoff = latest_full_scan(cat)
+    since = cutoff or 0
     root = cat.root or "(none)"
     out.append(f"Root: `{root}`  \nGenerated: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now))}\n")
 
@@ -125,6 +132,11 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
               "**PARTIAL SCAN.** The catalog does not contain a complete, unrestricted scan of the "
               "root. Everything below describes only what was scanned, not the whole NAS.")
     out.append(f"> {banner}\n")
+    if cutoff is not None:
+        sf = db.execute("SELECT COUNT(*) n FROM files WHERE last_seen_run<?", (cutoff,)).fetchone()["n"]
+        sd = db.execute("SELECT COUNT(*) n FROM directories WHERE last_seen_run<?", (cutoff,)).fetchone()["n"]
+        out.append(f"> Scoped to run {cutoff} (latest complete, unrestricted scan). "
+                   f"Excluded {sf:,} files and {sd:,} directories not seen since an earlier run.\n")
     out.append("## Scan scope\n")
     out.append(_table(["Run", "Status", "Started", "Scope", "Files seen", "Cap hit"], [
         [r["id"], r["status"], r["started_at"], describe_dict(json.loads(r["scope_json"])),
@@ -134,8 +146,9 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     ], right={0, 4}))
 
     t = db.execute("SELECT COUNT(*) n, COALESCE(SUM(size),0) b, "
-                   "SUM(sha256 IS NOT NULL) h, SUM(hash_error IS NOT NULL) he FROM files").fetchone()
-    nd = db.execute("SELECT COUNT(*) n FROM directories").fetchone()["n"]
+                   "SUM(sha256 IS NOT NULL) h, SUM(hash_error IS NOT NULL) he FROM files "
+                   "WHERE last_seen_run>=?", (since,)).fetchone()
+    nd = db.execute("SELECT COUNT(*) n FROM directories WHERE last_seen_run>=?", (since,)).fetchone()["n"]
     out.append("## Totals\n")
     out.append(_table(["Metric", "Value"], [
         ["Files", f"{t['n']:,}"], ["Directories", f"{nd:,}"], ["Total size", human(t["b"])],
@@ -143,7 +156,7 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
         ["Hash errors", f"{t['he'] or 0:,}"],
     ], right={1}))
 
-    roll = dir_rollup(cat)
+    roll = dir_rollup(cat, since)
     top_level = sorted(((p, v) for p, v in roll.items() if p and "/" not in p), key=lambda x: -x[1][1])
     rootfiles = roll.get("", [0, 0])
     out.append("## Storage by top-level directory\n")
@@ -154,7 +167,8 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     cats: Counter = Counter()
     cat_bytes: Counter = Counter()
     ext_stats = []
-    for r in db.execute("SELECT ext, COUNT(*) n, SUM(size) b FROM files GROUP BY ext"):
+    for r in db.execute("SELECT ext, COUNT(*) n, SUM(size) b FROM files "
+                          "WHERE last_seen_run>=? GROUP BY ext", (since,)):
         c = EXT_CATEGORY.get(r["ext"], "other")
         cats[c] += r["n"]
         cat_bytes[c] += r["b"]
@@ -170,7 +184,7 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
 
     out.append("## Age distribution (by modified time)\n")
     buckets = [[label, 0, 0] for label, _ in AGE_BUCKETS]
-    for r in db.execute("SELECT mtime_ns, size FROM files"):
+    for r in db.execute("SELECT mtime_ns, size FROM files WHERE last_seen_run>=?", (since,)):
         age = (now - r["mtime_ns"] / 1e9) / YEAR_S
         for i, (_, limit) in enumerate(AGE_BUCKETS):
             if limit is None or age < limit:
@@ -180,11 +194,14 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     out.append(_table(["Age", "Files", "Size"], [[b[0], f"{b[1]:,}", human(b[2])] for b in buckets], right={1, 2}))
 
     out.append("## Directory nesting\n")
-    row = db.execute("SELECT MAX(depth) m, AVG(depth) a FROM directories").fetchone()
+    row = db.execute("SELECT MAX(depth) m, AVG(depth) a FROM directories WHERE last_seen_run>=?",
+                     (since,)).fetchone()
     out.append(f"Maximum depth: **{row['m']}**, average directory depth: **{(row['a'] or 0):.1f}**\n")
-    hist = db.execute("SELECT depth, COUNT(*) n FROM directories GROUP BY depth ORDER BY depth").fetchall()
+    hist = db.execute("SELECT depth, COUNT(*) n FROM directories WHERE last_seen_run>=? "
+                      "GROUP BY depth ORDER BY depth", (since,)).fetchall()
     out.append(_table(["Depth", "Directories"], [[r["depth"], f"{r['n']:,}"] for r in hist], right={0, 1}))
-    deep = db.execute("SELECT path, depth FROM directories ORDER BY depth DESC, path LIMIT 5").fetchall()
+    deep = db.execute("SELECT path, depth FROM directories WHERE last_seen_run>=? "
+                      "ORDER BY depth DESC, path LIMIT 5", (since,)).fetchall()
     out.append("Deepest directories:\n")
     out.append(_table(["Depth", "Path"], [[r["depth"], f"`{r['path']}`"] for r in deep], right={0}))
 
@@ -192,21 +209,21 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     by_size = sorted(((p, v) for p, v in roll.items() if p), key=lambda x: -x[1][1])[:top]
     out.append(_table(["Directory (recursive)", "Files", "Size"],
                       [[f"`{p}`", f"{v[0]:,}", human(v[1])] for p, v in by_size], right={1, 2}))
-    leaf = [r for r in db.execute("SELECT dir_path, COUNT(*) n, SUM(size) b FROM files "
-                                  "GROUP BY dir_path ORDER BY n DESC LIMIT ?", (top,))]
+    leaf = [r for r in db.execute("SELECT dir_path, COUNT(*) n, SUM(size) b FROM files WHERE last_seen_run>=? "
+                                  "GROUP BY dir_path ORDER BY n DESC LIMIT ?", (since, top))]
     out.append("Directories with the most files directly inside:\n")
     out.append(_table(["Directory", "Files", "Size"],
                       [[f"`{r['dir_path'] or '/'}`", f"{r['n']:,}", human(r["b"])] for r in leaf], right={1, 2}))
 
     out.append("## Candidate historical computer backups\n")
     out.append("_Heuristic: backup-like names plus operating-system folder layouts. Candidates need human review._\n")
-    cands = backup_candidates(cat)[:top]
+    cands = backup_candidates(cat, since=since)[:top]
     out.append(_table(["Directory", "Score", "Files", "Size", "Why"],
                       [[f"`{c['path']}`", c["score"], f"{c['files']:,}", human(c["bytes"]), "; ".join(c["reasons"])]
                        for c in cands], right={1, 2, 3}))
 
     out.append("## Exact duplicates\n")
-    out.append(duplicates_section(cat, top))
+    out.append(duplicates_section(cat, top, since))
 
     e = db.execute("SELECT stage, COUNT(*) n FROM errors GROUP BY stage").fetchall()
     out.append("## Errors\n")
@@ -219,14 +236,16 @@ def build_report(cat: Catalog, top: int = 15, now: float | None = None) -> str:
     return "\n".join(out)
 
 
-def duplicates_section(cat: Catalog, top: int) -> str:
+def duplicates_section(cat: Catalog, top: int, since: int = 0) -> str:
     db = cat.db
-    cov = db.execute("SELECT COUNT(*) n, SUM(sha256 IS NOT NULL) h FROM files WHERE size>0").fetchone()
+    cov = db.execute("SELECT COUNT(*) n, SUM(sha256 IS NOT NULL) h FROM files "
+                    "WHERE size>0 AND last_seen_run>=?", (since,)).fetchone()
     if not cov["n"] or not cov["h"]:
         return "_No hashes yet. Run `archivist hash` (or scan without `--no-hash`)._\n"
     groups = db.execute(
-        "SELECT sha256, size, COUNT(*) n FROM files WHERE sha256 IS NOT NULL AND size>0 "
-        "GROUP BY sha256, size HAVING n>1 ORDER BY (n-1)*size DESC"
+        "SELECT sha256, size, COUNT(*) n FROM files "
+        "WHERE sha256 IS NOT NULL AND size>0 AND last_seen_run>=? "
+        "GROUP BY sha256, size HAVING n>1 ORDER BY (n-1)*size DESC", (since,)
     ).fetchall()
     redundant = sum(g["n"] - 1 for g in groups)
     wasted = sum((g["n"] - 1) * g["size"] for g in groups)
@@ -239,7 +258,8 @@ def duplicates_section(cat: Catalog, top: int) -> str:
     rows = []
     for g in groups[:top]:
         paths = [r["path"] for r in db.execute(
-            "SELECT path FROM files WHERE sha256=? AND size=? ORDER BY path LIMIT 3", (g["sha256"], g["size"]))]
+            "SELECT path FROM files WHERE sha256=? AND size=? AND last_seen_run>=? ORDER BY path LIMIT 3",
+            (g["sha256"], g["size"], since))]
         more = f" (+{g['n'] - 3} more)" if g["n"] > 3 else ""
         rows.append([g["n"], human(g["size"]), human((g["n"] - 1) * g["size"]),
                      "<br>".join(f"`{p}`" for p in paths) + more])

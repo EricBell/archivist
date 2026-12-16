@@ -68,3 +68,51 @@ def test_cli_subtree_requires_containment(tree, tmp_path):
         assert "not inside root" in str(e)
     else:
         raise AssertionError("expected SystemExit")
+
+
+def _rescan(tree, catalog, **kw):
+    return scan(catalog, scope_for(tree, **kw), make_bus()[0])
+
+
+def test_report_excludes_deleted_files_after_rescan(tree, catalog):
+    _rescan(tree, catalog)
+    (tree / "Media/Music/a.mp3").unlink()
+    _rescan(tree, catalog)
+    text = build_report(catalog)
+    assert "| Files | 11 |" in text
+    assert "Scoped to run 2" in text and "Excluded 1 files" in text
+
+
+def test_report_moved_file_counted_once_and_not_a_duplicate(tree, catalog):
+    _rescan(tree, catalog)
+    os.rename(tree / "Media/Music/b.mp3", tree / "Media/Photos/b_moved.mp3")
+    _rescan(tree, catalog)
+    text = build_report(catalog)
+    assert "| Files | 12 |" in text
+    assert "| Duplicate groups | 1 |" in text and "| Redundant copies | 2 |" in text  # only the dup*.txt trio
+    assert "Media/Music/b.mp3" not in text
+
+
+def test_partial_rescan_does_not_hide_earlier_full_scan(tree, catalog):
+    _rescan(tree, catalog)
+    _rescan(tree, catalog, scan_path="Work")
+    text = build_report(catalog)
+    assert "| Files | 12 |" in text
+    assert "Scoped to run 1" in text and "Excluded 0 files" in text
+
+
+def test_no_full_scan_keeps_existing_behavior(tree, catalog):
+    _rescan(tree, catalog, scan_path="Work")
+    text = build_report(catalog)
+    assert "PARTIAL SCAN" in text and "Scoped to run" not in text
+    assert "| Files | 5 |" in text
+
+
+def test_stale_directories_excluded_from_rollup_and_backups(tree, catalog):
+    import shutil
+    _rescan(tree, catalog, hash=False)
+    shutil.rmtree(tree / "Backup2017")
+    _rescan(tree, catalog, hash=False)
+    assert "Backup2017" not in dir_rollup(catalog, since=2)
+    assert "Backup2017" not in {c["path"] for c in backup_candidates(catalog, since=2)}
+    assert "Backup2017" in {c["path"] for c in backup_candidates(catalog)}  # default unchanged
